@@ -4,7 +4,7 @@ Converts a PDF into Markdown by inferring structure from typography, because a P
 
 ![Python](https://img.shields.io/badge/Python-3.13-3776AB)
 ![FastAPI](https://img.shields.io/badge/FastAPI-0.141-009688)
-![Tests](https://img.shields.io/badge/tests-199%20passing-success)
+![Tests](https://img.shields.io/badge/tests-206%20passing-success)
 ![Docker](https://img.shields.io/badge/Docker-Enabled-2496ED)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
@@ -254,7 +254,9 @@ Three more details:
   five seconds with nobody stopping it, the child kills its own group.
 - Starting a child costs half a second to a second, Python and pdfplumber imported afresh, which is small beside a
   real notice. Nothing queues conversions: each request gets its own child, bounded by the container's CPU, memory
-  and pid limits.
+  and pid limits, and at most `MAX_CONCURRENT_CONVERSIONS` run at once. Past that a request is answered `503` with the
+  code `server_busy` and a `Retry-After`, since every child holds a whole PDF and one list of candidates can take
+  hundreds of megabytes.
 
 `python -m app.normalized` still converts in the process that runs it, without a limit, which is what a batch job
 wants.
@@ -328,6 +330,7 @@ which quietly mangled a legitimate `report..final.pdf` into `report.md`.
 | A scan with no text | 200 with a warning |
 | The conversion ran past `CONVERSION_TIMEOUT_SECONDS` and was stopped | 504 |
 | The conversion process died without answering | 500 |
+| `MAX_CONCURRENT_CONVERSIONS` conversions are already running | 503 |
 
 A 422 is the honest answer for a file that passed validation but could not be read: the request was well formed, the
 content was not processable.
@@ -414,6 +417,8 @@ tests/
 schemas/              NormalizedDocument v1 schema and examples
 scripts/              benchmark against real notices, and the time limit smoke for the image
 docs/                 benchmark report and decisions, in Portuguese
+AGENTS.md             rules for whoever maintains this, people or agents, in Portuguese
+constraints.txt       every dependency pinned to the versions CI tested
 ```
 
 ## How to run
@@ -455,7 +460,7 @@ pytest
 pytest --cov=app --cov-report=term-missing
 ```
 
-199 tests. The PDFs they run against are built during the test rather than committed, so a test can state exactly
+206 tests. The PDFs they run against are built during the test rather than committed, so a test can state exactly
 what went into the document and a failure names the heuristic that broke. Scanned PDFs are built the same way, by
 rendering a generated PDF to images, and the OCR tests skip themselves when tesseract is not installed. The time
 limit tests check what is left in the process table, read from `/proc`, so they run on Linux only.
@@ -528,6 +533,10 @@ sending one, and `conversionTimeoutSeconds`, the time limit. `/api/convert/json`
 | `not_a_pdf` | The header is not `%PDF-` |
 | `conversion_timeout` | 504: the conversion took longer than the limit, which `timeoutSeconds` gives, and was stopped |
 | `conversion_failed` | 500: the conversion process died without answering |
+| `server_busy` | 503: `MAX_CONCURRENT_CONVERSIONS` conversions are already running; try again after `Retry-After` seconds |
+
+An upload over `MAX_UPLOAD_BYTES` is turned away by its `Content-Length` before the body is read, with the same 400
+and `file_too_large`; without a `Content-Length`, reading stops one byte past the limit.
 
 ## Configuration
 
@@ -541,6 +550,12 @@ sending one, and `conversionTimeoutSeconds`, the time limit. `/api/convert/json`
 | `OCR_LANG` | Tesseract languages, joined with `+` | `eng`, and `por+eng` in Docker Compose |
 | `OCR_MAX_PAGES` | Scanned pages read per document; the rest are skipped and reported | `30` |
 | `CONVERSION_TIMEOUT_SECONDS` | Seconds a conversion may run before it is stopped and answered with a 504; a whole number, 1 or more | `240` |
+| `MAX_CONCURRENT_CONVERSIONS` | Conversions running at once; past it, a 503. Each holds a whole PDF, so raise it with the memory | `2` |
+| `MEMORY_LIMIT`, `CPU_LIMIT` | What Docker Compose lets the container use, the same as the Automation Core | `2g`, `1.5` |
+
+Every dependency, direct or not, is pinned in `constraints.txt` to the versions CI tested, and the image is based on
+Debian trixie by name, so a rebuild gives the same output for the same PDF. How to upgrade is in
+[`AGENTS.md`](AGENTS.md).
 
 The Docker image installs tesseract with English and Portuguese. If `OCR_LANG` names a language whose data is not
 installed, the startup log says so and scanned pages are reported rather than read.
@@ -571,7 +586,8 @@ Being explicit, because a converter that claims to handle everything is lying:
 - [ ] Column detection for multi column layouts
 - [x] Strip repeated headers and footers by detecting text that recurs at the same position
 - [ ] Extract images and reference them from the Markdown
-- [ ] Rate limiting, before this is exposed publicly
+- [x] A cap on conversions running at once, and oversized uploads refused before they are read
+- [ ] Authentication and per client rate limiting, before this is exposed publicly; until then, behind a proxy that does both
 
 ## License
 

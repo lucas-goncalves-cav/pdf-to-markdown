@@ -154,3 +154,35 @@ e onde ela não morria antes, o limite de tempo cortava (`504`, mpu2025, tcepe e
   e o Core reaproveita o que já converteu.
 - **O tempo continua do chamador:** uma relação de 300 páginas leva minutos. Quanto ela pode levar
   é o `CONVERSION_TIMEOUT_SECONDS` do deploy (no Core, `NORMALIZADOR_CONVERSION_TIMEOUT_SECONDS`).
+
+## PM-012. Limite de conversões simultâneas e upload grande recusado antes de ser lido
+
+**Data:** 01/12/2026
+
+Cada conversão é um processo com o PDF inteiro, e nada limitava quantos rodavam juntos: dez uploads
+ao mesmo tempo eram dez processos, cada um podendo passar de 100 MB, num serviço sem autenticação
+cujo compose publica a porta. E um upload de qualquer tamanho era gravado inteiro em `/tmp` (tmpfs de
+512 MB no Core, memória do container) e depois lido inteiro para a memória, antes de o limite ser
+conferido.
+
+- **`MAX_CONCURRENT_CONVERSIONS`** (padrão 2): passou disso, `503` com `code: server_busy` e
+  `Retry-After: 30`, sem fila. O Core trata 5xx como transitório e repete; a fila do Radar tem um
+  executor só, então em produção ele nunca chega ao limite.
+- **Corpo grande:** acima de `MAX_UPLOAD_BYTES` mais 64 KiB de formulário, o `Content-Length` já basta
+  para responder o mesmo `400 file_too_large`, antes de ler o corpo. Sem `Content-Length` (upload em
+  partes), a leitura para um byte depois do limite.
+- A saída não muda: `CONVERTER_VERSION` continua 1.1.0.
+
+## PM-013. Dependências travadas e pypdf fora da imagem
+
+**Data:** 01/12/2026
+
+`requirements.txt` fixava só as dependências diretas. Remontar a imagem trazia o pdfminer.six, o
+pypdfium2 e o Pillow mais novos, que podem mudar a saída do mesmo PDF sem `CONVERTER_VERSION` nova, e
+a base `python:3.13-slim` pode trocar de Debian e, com ele, de tesseract.
+
+- `constraints.txt` trava todas, diretas e indiretas, nas versões que o CI testou na `25a5d5b`
+  (17/11/2026), a que roda no Core. A base passa a `python:3.13-slim-trixie`.
+- `pypdf` 6.19.0 ia na imagem com 18 vulnerabilidades conhecidas e o serviço não o importa: só os
+  testes o usam. Foi para `requirements-dev.txt`, na 6.21.4, que corrige todas.
+- Como atualizar uma dependência está em `AGENTS.md`.
