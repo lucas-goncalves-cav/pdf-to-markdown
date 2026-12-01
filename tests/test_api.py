@@ -276,6 +276,21 @@ class TestUploadValidation:
 
         assert response.status_code == 422
 
+    def test_a_password_protected_pdf_says_why_it_cannot_be_read(self, simple_pdf: bytes) -> None:
+        import io
+
+        from pypdf import PdfWriter
+
+        writer = PdfWriter(clone_from=io.BytesIO(simple_pdf))
+        writer.encrypt(user_password="secret", owner_password="owner")
+        protected = io.BytesIO()
+        writer.write(protected)
+
+        response = upload(protected.getvalue())
+
+        assert response.status_code == 422
+        assert "Password" in response.json()["detail"]
+
 
 class TestTimeLimit:
     """A conversion past the limit is stopped and answered, and the service carries on."""

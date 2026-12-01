@@ -4,7 +4,7 @@ Converts a PDF into Markdown by inferring structure from typography, because a P
 
 ![Python](https://img.shields.io/badge/Python-3.13-3776AB)
 ![FastAPI](https://img.shields.io/badge/FastAPI-0.141-009688)
-![Tests](https://img.shields.io/badge/tests-206%20passing-success)
+![Tests](https://img.shields.io/badge/tests-207%20passing-success)
 ![Docker](https://img.shields.io/badge/Docker-Enabled-2496ED)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
@@ -460,7 +460,7 @@ pytest
 pytest --cov=app --cov-report=term-missing
 ```
 
-206 tests. The PDFs they run against are built during the test rather than committed, so a test can state exactly
+207 tests. The PDFs they run against are built during the test rather than committed, so a test can state exactly
 what went into the document and a failure names the heuristic that broke. Scanned PDFs are built the same way, by
 rendering a generated PDF to images, and the OCR tests skip themselves when tesseract is not installed. The time
 limit tests check what is left in the process table, read from `/proc`, so they run on Linux only.

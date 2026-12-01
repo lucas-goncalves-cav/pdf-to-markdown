@@ -119,7 +119,9 @@ def extract_document(
     except PdfExtractionError:
         raise
     except Exception as error:  # pragma: no cover - depends on the file
-        raise PdfExtractionError(f"Could not read the PDF: {error}") from error
+        # Some errors have no message, a password protected PDF among them, and
+        # then the repr, PdfminerException(PDFPasswordIncorrect()), is the clue.
+        raise PdfExtractionError(f"Could not read the PDF: {str(error) or repr(error)}") from error
 
     return ExtractedDocument(
         lines=lines,
