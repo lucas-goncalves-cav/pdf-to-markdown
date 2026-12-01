@@ -80,12 +80,18 @@ def validate_size(data: bytes, limits: UploadLimits) -> None:
         raise UploadRejected("The uploaded file is empty.", code="empty_file")
 
     if len(data) > limits.max_bytes:
-        megabytes = limits.max_bytes / (1024 * 1024)
+        raise file_too_large(limits)
 
-        raise UploadRejected(
-            f"The file is larger than the {megabytes:.0f}MB limit.",
-            code="file_too_large",
-        )
+
+def file_too_large(limits: UploadLimits) -> UploadRejected:
+    """The rejection for an upload over the limit, also used before the body is read."""
+
+    megabytes = limits.max_bytes / (1024 * 1024)
+
+    return UploadRejected(
+        f"The file is larger than the {megabytes:.0f}MB limit.",
+        code="file_too_large",
+    )
 
 
 def validate_magic_bytes(data: bytes) -> None:

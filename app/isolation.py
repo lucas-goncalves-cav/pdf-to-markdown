@@ -302,8 +302,14 @@ def _watch(*, parent: int, seconds: float) -> None:
 
     deadline = time.monotonic() + seconds
 
+    # On Windows the python.exe of a venv is a launcher that starts the real
+    # interpreter, so the parent is the launcher, never the server, and every
+    # conversion stopped itself at once. There only the deadline is watched.
+    def server_alive() -> bool:
+        return not _POSIX or os.getppid() == parent
+
     def watch() -> None:
-        while os.getppid() == parent and time.monotonic() < deadline:
+        while server_alive() and time.monotonic() < deadline:
             time.sleep(0.5)
 
         logger.error("Stopping an abandoned conversion.")

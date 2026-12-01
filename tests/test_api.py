@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -246,12 +248,48 @@ class TestUploadValidation:
         assert response.status_code == 400
         assert response.json()["detail"]["code"] == "file_too_large"
 
+    def test_an_oversized_body_is_rejected_before_it_is_read(self, monkeypatch) -> None:
+        def must_not_run(**_):
+            raise AssertionError("the upload reached validation")
+
+        monkeypatch.setattr(main, "validate_upload", must_not_run)
+        oversized = b"%PDF-" + b"0" * (main.LIMITS.max_bytes + main.FORM_OVERHEAD_BYTES)
+
+        response = upload(oversized)
+
+        assert response.status_code == 400
+        assert response.json()["detail"]["code"] == "file_too_large"
+
+    def test_a_file_one_byte_over_the_limit_is_rejected_by_the_capped_read(self) -> None:
+        # Small enough to pass the Content-Length check, so the read decides.
+        oversized = b"%PDF-" + b"0" * (main.LIMITS.max_bytes - 4)
+
+        response = upload(oversized)
+
+        assert response.status_code == 400
+        assert response.json()["detail"]["code"] == "file_too_large"
+
     def test_a_pdf_that_cannot_be_parsed_is_unprocessable_not_a_bad_request(self) -> None:
         # Correct header, corrupt body: the request was well formed, the
         # content was not processable.
         response = upload(b"%PDF-1.4\nbut the rest is garbage")
 
         assert response.status_code == 422
+
+    def test_a_password_protected_pdf_says_why_it_cannot_be_read(self, simple_pdf: bytes) -> None:
+        import io
+
+        from pypdf import PdfWriter
+
+        writer = PdfWriter(clone_from=io.BytesIO(simple_pdf))
+        writer.encrypt(user_password="secret", owner_password="owner")
+        protected = io.BytesIO()
+        writer.write(protected)
+
+        response = upload(protected.getvalue())
+
+        assert response.status_code == 422
+        assert "Password" in response.json()["detail"]
 
 
 class TestTimeLimit:
@@ -281,20 +319,20 @@ class TestTimeLimit:
     def test_the_default_answers_before_the_automation_core_gives_up(self, monkeypatch) -> None:
         monkeypatch.delenv("CONVERSION_TIMEOUT_SECONDS", raising=False)
 
-        assert main._positive_seconds("CONVERSION_TIMEOUT_SECONDS", 240) == 240
-        assert main._positive_seconds("CONVERSION_TIMEOUT_SECONDS", 240) < 300
+        assert main._positive_int("CONVERSION_TIMEOUT_SECONDS", 240) == 240
+        assert main._positive_int("CONVERSION_TIMEOUT_SECONDS", 240) < 300
 
     def test_the_limit_comes_from_the_environment(self, monkeypatch) -> None:
         monkeypatch.setenv("CONVERSION_TIMEOUT_SECONDS", "90")
 
-        assert main._positive_seconds("CONVERSION_TIMEOUT_SECONDS", 240) == 90
+        assert main._positive_int("CONVERSION_TIMEOUT_SECONDS", 240) == 90
 
     @pytest.mark.parametrize("value", ["0", "-5"])
     def test_a_limit_below_one_second_is_refused(self, monkeypatch, value: str) -> None:
         monkeypatch.setenv("CONVERSION_TIMEOUT_SECONDS", value)
 
         with pytest.raises(ValueError, match="CONVERSION_TIMEOUT_SECONDS"):
-            main._positive_seconds("CONVERSION_TIMEOUT_SECONDS", 240)
+            main._positive_int("CONVERSION_TIMEOUT_SECONDS", 240)
 
     def test_the_normalized_document_route_answers_504(self, stuck, simple_pdf: bytes) -> None:
         response = self.post(
@@ -341,6 +379,61 @@ class TestTimeLimit:
 
         assert response.status_code == 500
         assert response.json()["detail"]["code"] == "conversion_failed"
+
+
+class TestConcurrencyLimit:
+    """Past MAX_CONCURRENT_CONVERSIONS a request is turned away, and every slot comes back."""
+
+    @staticmethod
+    def post(route: str, data: bytes, **headers):
+        return client.post(
+            route, files={"file": ("document.pdf", data, "application/pdf")}, headers=headers
+        )
+
+    @pytest.fixture
+    def one_slot(self, monkeypatch):
+        slots = threading.BoundedSemaphore(1)
+        monkeypatch.setattr(main, "_conversion_slots", slots)
+
+        return slots
+
+    def test_a_conversion_past_the_limit_answers_503(self, one_slot, simple_pdf: bytes) -> None:
+        one_slot.acquire()
+
+        try:
+            response = self.post(
+                "/api/normalized-document", simple_pdf, **{"X-Correlation-Id": "corr-busy"}
+            )
+        finally:
+            one_slot.release()
+
+        assert response.status_code == 503
+        assert response.json()["detail"]["code"] == "server_busy"
+        assert response.headers["Retry-After"] == "30"
+        assert response.headers["X-Correlation-Id"] == "corr-busy"
+
+    def test_the_slot_comes_back_after_a_conversion(self, one_slot, simple_pdf: bytes) -> None:
+        assert self.post("/api/convert", simple_pdf).status_code == 200
+        assert self.post("/api/convert", simple_pdf).status_code == 200
+
+    def test_the_slot_comes_back_after_a_failure(
+        self, one_slot, monkeypatch, simple_pdf: bytes
+    ) -> None:
+        with monkeypatch.context() as patch:
+            patch.setattr(main, "CONVERSION_TIMEOUT_SECONDS", 1)
+            patch.setattr(pipeline, "convert", workloads.spin)
+
+            assert self.post("/api/convert", simple_pdf).status_code == 504
+
+        # Neither would be a 503 if the timeout, or then the 422, kept the slot.
+        assert self.post("/api/convert", b"%PDF-1.4\nbut the rest is garbage").status_code == 422
+        assert self.post("/api/convert", simple_pdf).status_code == 200
+
+    def test_the_limit_comes_from_the_environment(self, monkeypatch) -> None:
+        monkeypatch.setenv("MAX_CONCURRENT_CONVERSIONS", "0")
+
+        with pytest.raises(ValueError, match="MAX_CONCURRENT_CONVERSIONS"):
+            main._positive_int("MAX_CONCURRENT_CONVERSIONS", 2)
 
 
 class TestFilenameSanitisation:
