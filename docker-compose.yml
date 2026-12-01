@@ -11,6 +11,19 @@ services:
       OCR_LANG: ${OCR_LANG:-por+eng}
       OCR_MAX_PAGES: ${OCR_MAX_PAGES:-30}
       CONVERSION_TIMEOUT_SECONDS: ${CONVERSION_TIMEOUT_SECONDS:-240}
+      MAX_CONCURRENT_CONVERSIONS: ${MAX_CONCURRENT_CONVERSIONS:-2}
     ports:
       - "${API_PORT:-8000}:8000"
+    # The restrictions the Automation Core runs it with. The service parses
+    # files from strangers, and a PDF can ask for gigabytes, so the kernel
+    # bounds what one conversion can take, and nothing outside /tmp is writable.
+    read_only: true
+    tmpfs:
+      - /tmp:size=512m
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: ${MEMORY_LIMIT:-2g}
+    cpus: ${CPU_LIMIT:-1.5}
+    pids_limit: 256
     restart: unless-stopped

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 import uuid
 from typing import Literal
 
@@ -14,7 +15,13 @@ from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
 from app import isolation
-from app.api.validation import UploadLimits, UploadRejected, safe_output_name, validate_upload
+from app.api.validation import (
+    UploadLimits,
+    UploadRejected,
+    file_too_large,
+    safe_output_name,
+    validate_upload,
+)
 from app.converters import ocr as ocr_engine
 from app.converters import pipeline
 from app.converters.extractor import PdfExtractionError
@@ -35,11 +42,15 @@ LIMITS = UploadLimits(
 )
 
 
-def _positive_seconds(name: str, default: int) -> int:
+#: Room for the multipart boundaries and the form fields sent with the file.
+FORM_OVERHEAD_BYTES = 64 * 1024
+
+
+def _positive_int(name: str, default: int) -> int:
     value = int(os.getenv(name, default))
 
     if value < 1:
-        raise ValueError(f"{name} must be a whole number of seconds, 1 or more, not {value}.")
+        raise ValueError(f"{name} must be a whole number, 1 or more, not {value}.")
 
     return value
 
@@ -48,7 +59,13 @@ def _positive_seconds(name: str, default: int) -> int:
 #: Shorter than the 300 seconds the Automation Core waits, so the caller hears
 #: that the conversion was stopped instead of timing out while the work goes
 #: on. The README explains the 240.
-CONVERSION_TIMEOUT_SECONDS = _positive_seconds("CONVERSION_TIMEOUT_SECONDS", 240)
+CONVERSION_TIMEOUT_SECONDS = _positive_int("CONVERSION_TIMEOUT_SECONDS", 240)
+
+#: Conversions running at once. Each is a process holding the whole PDF, and
+#: one list of candidates can take hundreds of megabytes, so past this a
+#: request is turned away with a 503 rather than starting yet another.
+MAX_CONCURRENT_CONVERSIONS = _positive_int("MAX_CONCURRENT_CONVERSIONS", 2)
+_conversion_slots = threading.BoundedSemaphore(MAX_CONCURRENT_CONVERSIONS)
 
 
 def _env_flag(name: str, default: bool) -> bool:
@@ -95,10 +112,33 @@ app = FastAPI(
 # ALLOWED_ORIGINS to the sites that should be able to call it.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=os.getenv("ALLOWED_ORIGINS", "*").split(","),
+    allow_origins=[origin.strip() for origin in os.getenv("ALLOWED_ORIGINS", "*").split(",")],
     allow_methods=["GET", "POST"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def reject_oversized_bodies(request: Request, call_next):
+    """Turn away an upload over the limit before its body is read.
+
+    Starlette spools an upload of any size to /tmp before a route sees it, and
+    in production /tmp is a 512 MB tmpfs, memory the container is charged for.
+    """
+
+    # shortcut: a chunked upload has no Content-Length, so only the capped read
+    # in _read_and_validate stops it; put a proxy limit in front if that matters.
+    length = request.headers.get("content-length", "")
+
+    if length.isdigit() and int(length) > LIMITS.max_bytes + FORM_OVERHEAD_BYTES:
+        error = file_too_large(LIMITS)
+        logger.warning("Rejected an upload (%s): %s", error.code, error)
+
+        return JSONResponse(
+            status_code=400, content={"detail": {"code": error.code, "message": str(error)}}
+        )
+
+    return await call_next(request)
 
 
 class ConvertResponse(BaseModel):
@@ -167,7 +207,8 @@ async def convert(
     )
 
     logger.info(
-        "Converted %s: %d pages, %d blocks.",
+        # %r: the name is the caller's, and a line break in it would forge a log line.
+        "Converted %r: %d pages, %d blocks.",
         file.filename,
         result.page_count,
         result.block_count,
@@ -273,6 +314,25 @@ async def _convert(function, data: bytes, *, correlation_id: str | None = None, 
 
     headers = {"X-Correlation-Id": correlation_id} if correlation_id else None
 
+    if not _conversion_slots.acquire(blocking=False):
+        logger.warning(
+            "Turned a conversion away: %d already running. correlation_id=%s",
+            MAX_CONCURRENT_CONVERSIONS,
+            correlation_id,
+        )
+
+        # 503 rather than a queue: a caller that retries later, as the Core does
+        # with any 5xx, costs nothing while it waits.
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "server_busy",
+                "message": f"{MAX_CONCURRENT_CONVERSIONS} conversions are already running. "
+                "Try again shortly.",
+            },
+            headers={**(headers or {}), "Retry-After": "30"},
+        )
+
     try:
         return await run_in_threadpool(
             isolation.run,
@@ -314,6 +374,8 @@ async def _convert(function, data: bytes, *, correlation_id: str | None = None, 
             detail={"code": "conversion_failed", "message": str(error)},
             headers=headers,
         ) from error
+    finally:
+        _conversion_slots.release()
 
 
 @app.post(
@@ -360,12 +422,11 @@ async def convert_to_format(
 async def _read_and_validate(file: UploadFile) -> bytes:
     """Read the upload into memory and run every validation check.
 
-    Reading the whole file is acceptable at a 10MB limit. A service accepting
-    larger files would stream to disk and validate the header from the first
-    chunk instead.
+    Reading the whole file is acceptable at a limit of tens of megabytes. One
+    byte past the limit is enough to know it is too large, so no more is read.
     """
 
-    data = await file.read()
+    data = await file.read(LIMITS.max_bytes + 1)
 
     try:
         validate_upload(
