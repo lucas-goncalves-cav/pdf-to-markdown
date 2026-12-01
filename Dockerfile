@@ -1,4 +1,6 @@
-FROM python:3.13-slim AS base
+# Debian named, so a rebuild cannot move to another release and its tesseract,
+# which would change what OCR reads.
+FROM python:3.13-slim-trixie AS base
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -9,7 +11,7 @@ WORKDIR /app
 # Installed before the source so a code change does not invalidate the
 # dependency layer. Tesseract, with English and Portuguese, reads scanned
 # pages; OCR_LANG picks which of the installed languages are used.
-COPY requirements.txt ./
+COPY requirements.txt constraints.txt ./
 RUN pip install --no-cache-dir -r requirements.txt \
     && apt-get update \
     && apt-get install -y --no-install-recommends \
